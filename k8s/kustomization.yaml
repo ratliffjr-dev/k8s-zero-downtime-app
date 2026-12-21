@@ -20,8 +20,8 @@ secretGenerator:
 # One place to set image names and versions (make set-image does this for you)
 images:
   - name: k8s-app-backend
-    newName: DOCKERHUB_USER/k8s-app-backend
+    newName: eazayydev/k8s-app-backend
     newTag: v1.0.0
   - name: k8s-app-frontend
-    newName: DOCKERHUB_USER/k8s-app-frontend
+    newName: eazayydev/k8s-app-frontend
     newTag: v1.0.0
