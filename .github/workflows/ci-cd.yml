@@ -92,7 +92,7 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     strategy:
-      fail-fast: true
+      fail-fast: false     # report both image scans even if one fails
       matrix:
         component: [backend, frontend]
     steps:
