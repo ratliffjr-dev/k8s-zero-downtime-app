@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: k8s-app
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - backend-deployment.yaml
+  - backend-service.yaml
+  - frontend-deployment.yaml
+  - frontend-service.yaml
+
+# The Secret is built from secret.env, which is git-ignored.
+# The hash suffix means changing the key triggers a rolling update automatically.
+secretGenerator:
+  - name: backend-secret
+    envs:
+      - secret.env
+
+# One place to set image names and versions (make set-image does this for you)
+images:
+  - name: k8s-app-backend
+    newName: DOCKERHUB_USER/k8s-app-backend
+    newTag: v1.0.0
+  - name: k8s-app-frontend
+    newName: DOCKERHUB_USER/k8s-app-frontend
+    newTag: v1.0.0

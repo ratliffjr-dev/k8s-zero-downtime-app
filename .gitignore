@@ -1,0 +1,9 @@
+# secrets
+k8s/secret.env
+.env
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
