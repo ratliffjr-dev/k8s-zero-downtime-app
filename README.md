@@ -4,7 +4,7 @@ A two-tier web app (nginx frontend + Flask API) containerized with Docker and de
 
 The problem this solves: an app running on a single server goes down whenever that server does, and every deploy means downtime. Here, the same app runs as replicated pods that Kubernetes restarts on failure and replaces one at a time on deploy. A load test confirms that no requests are dropped during a full rolling restart.
 
-![Frontend showing backend data](docs/screenshots/app.png)
+![The app running on Kubernetes](docs/screenshots/app-k8s.png)
 
 ---
 
@@ -53,14 +53,30 @@ flowchart LR
 
 ## Results
 
-> Fill these in from your own run. The commands are below.
+Measured on a local 3-node kind cluster (1 control plane, 2 workers).
 
 | Check | Result |
 |---|---|
-| Pods running | 3/3 frontend, 1/1 backend: `kubectl get pods` ([screenshot](docs/screenshots/pods.png)) |
-| Self-healing | Deleted a frontend pod and Kubernetes replaced it in __ seconds |
-| Zero-downtime rollout | __ requests during a full rolling restart, **__ failed** (`make zero-downtime`) |
-| Unit tests | 6/6 passing (`make test`) |
+| **Zero-downtime rollout** | **544 / 544 requests succeeded, 0 failed**, while every frontend and backend pod was restarted (`make zero-downtime`) |
+| **Self-healing** | Deleted a frontend pod and was back to 3/3 ready replicas in **6.6 seconds** |
+| **Deployment** | 3/3 frontend + 1/1 backend pods `Running` with 0 restarts, spread across both worker nodes |
+| **Unit tests** | 6/6 passing (`make test`) |
+| **Images** | [`eazayydev/k8s-app-frontend:v1.0.0`](https://hub.docker.com/r/eazayydev/k8s-app-frontend) · [`eazayydev/k8s-app-backend:v1.0.0`](https://hub.docker.com/r/eazayydev/k8s-app-backend) |
+
+<table>
+<tr>
+<td><b>Rolling restart under load</b><br><img src="docs/screenshots/zero-downtime.png" alt="544 of 544 requests OK during a rolling restart"></td>
+</tr>
+<tr>
+<td><b>Self-healing: pod deleted, replacement ready</b><br><img src="docs/screenshots/self-healing.png" alt="Frontend pod deleted and replaced in 6.6 seconds"></td>
+</tr>
+<tr>
+<td><b>Pods and services</b><br><img src="docs/screenshots/pods.png" alt="kubectl get pods,svc"></td>
+</tr>
+<tr>
+<td><b>Same images under Docker Compose</b><br><img src="docs/screenshots/app.png" alt="App running locally under Docker Compose"></td>
+</tr>
+</table>
 
 ---
 
@@ -68,11 +84,15 @@ flowchart LR
 
 ### Prerequisites
 
-Docker (with buildx), [kind](https://kind.sigs.k8s.io/), kubectl, make, and a Docker Hub account. On Arch Linux:
+Docker Engine with the buildx and compose plugins, [kind](https://kind.sigs.k8s.io/), kubectl, make, and a Docker Hub account. Tested on Ubuntu 26.04:
 
 ```bash
-sudo pacman -S --needed docker docker-buildx docker-compose kind kubectl make
-sudo systemctl enable --now docker && sudo usermod -aG docker $USER   # log out/in after
+# Docker Engine from Docker's apt repo: https://docs.docker.com/engine/install/ubuntu/
+sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin make
+sudo usermod -aG docker $USER                      # log out/in after
+sudo snap install kubectl --classic
+curl -Lo kind https://github.com/kubernetes-sigs/kind/releases/latest/download/kind-linux-amd64
+chmod +x kind && sudo mv kind /usr/local/bin/kind
 ```
 
 ### 1. Run it locally with Docker Compose
@@ -142,7 +162,8 @@ make clean        # deletes the kind cluster
 | nginx variables like `$host` could get wiped at startup | The nginx image fills environment variables into the config template, and that can clobber nginx's own `$variables` | Set `NGINX_ENVSUBST_FILTER=BACKEND_URL` so only that one variable is filled in |
 | A real secret could end up in git | A plain `secret.yaml` with the key in it is easy to commit by accident | Kustomize `secretGenerator` builds the Secret from a git-ignored `secret.env`. Only `secret.env.example` is committed. |
 | The frontend could reach the backend in Compose but not in Kubernetes | The backend's address is different in each environment (`backend` vs `backend-service`) | The address is set when the container starts, from Compose's environment or the ConfigMap, instead of being baked into the image |
-| <!-- add anything you hit while running it --> | | |
+| Docker builds failed with `docker-credential-desktop: executable file not found` | After Docker Desktop was removed, `~/.docker/config.json` still pointed at its credential helper | Removed the `credsStore` entry so the Docker Engine uses its default credential storage |
+| `docker push` was denied | The image was tagged with the wrong Docker Hub namespace | Made the namespace a single Makefile variable (`DOCKERHUB_USER`) used by both `push` and `set-image`, so tags and manifests always match |
 
 ---
 
