@@ -148,6 +148,9 @@ jobs:
           config: kind/cluster.yaml
           cluster_name: k8s-app
 
+      - name: Wait for all nodes to be Ready
+        run: kubectl wait --for=condition=Ready nodes --all --timeout=180s
+
       - name: Configure release
         run: |
           # Throwaway key for this run only; generated here, never printed or stored
