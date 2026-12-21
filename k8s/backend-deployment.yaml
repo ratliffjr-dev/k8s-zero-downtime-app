@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: k8s-zero-downtime-app
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1          # start the new pod first...
+      maxUnavailable: 0    # ...and never drop below the desired count
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: backend
+        app.kubernetes.io/part-of: k8s-zero-downtime-app
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: backend
+          image: k8s-app-backend          # real name/tag set in kustomization.yaml
+          ports:
+            - name: http
+              containerPort: 5000
+          env:
+            - name: APP_ENV
+              valueFrom: { configMapKeyRef: { name: app-config, key: APP_ENV } }
+            - name: APP_MESSAGE
+              valueFrom: { configMapKeyRef: { name: app-config, key: APP_MESSAGE } }
+            - name: API_KEY
+              valueFrom: { secretKeyRef: { name: backend-secret, key: API_KEY } }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits:   { cpu: 100m, memory: 128Mi }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec: { command: ["sleep", "5"] }   # let the Service stop routing before shutdown
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }

@@ -1,0 +1,25 @@
+# Local test: both containers on one network. Open http://localhost:8080
+services:
+  backend:
+    build: ./backend
+    image: ${DOCKERHUB_USER:-local}/k8s-app-backend:${TAG:-v1.0.0}
+    environment:
+      APP_ENV: local
+      APP_MESSAGE: Hello from Docker Compose
+      API_KEY: local-dev-key            # fake value, for local testing only
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/readyz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  frontend:
+    build: ./frontend
+    image: ${DOCKERHUB_USER:-local}/k8s-app-frontend:${TAG:-v1.0.0}
+    environment:
+      BACKEND_URL: http://backend:5000  # service name, not localhost
+    ports:
+      - "8080:8080"
+    depends_on:
+      backend:
+        condition: service_healthy

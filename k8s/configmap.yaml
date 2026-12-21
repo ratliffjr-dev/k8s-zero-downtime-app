@@ -1,0 +1,9 @@
+# Non-secret settings, kept outside the images
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+data:
+  APP_ENV: kubernetes
+  APP_MESSAGE: Hello from Kubernetes
+  BACKEND_URL: http://backend-service:5000

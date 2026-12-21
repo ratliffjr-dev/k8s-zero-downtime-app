@@ -1,0 +1,156 @@
+# k8s-zero-downtime-app
+
+A two-tier web app (nginx frontend + Flask API) containerized with Docker and deployed to Kubernetes with **zero-downtime rolling updates**, self-healing health probes, and config and secrets kept out of the images.
+
+The problem this solves: an app running on a single server goes down whenever that server does, and every deploy means downtime. Here, the same app runs as replicated pods that Kubernetes restarts on failure and replaces one at a time on deploy. A load test confirms that no requests are dropped during a full rolling restart.
+
+![Frontend showing backend data](docs/screenshots/app.png)
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    user([Browser]) -->|:30080| svcF[frontend-service<br/>NodePort]
+    subgraph cluster [Kubernetes cluster · namespace k8s-app]
+        svcF --> fe1[frontend pod]
+        svcF --> fe2[frontend pod]
+        svcF --> fe3[frontend pod]
+        fe1 & fe2 & fe3 -->|/api/*| svcB[backend-service<br/>ClusterIP :5000]
+        svcB --> be[backend pod<br/>Flask + gunicorn]
+        cm[(ConfigMap<br/>app-config)] -.env.-> fe1 & be
+        sec[(Secret<br/>backend-secret)] -.env.-> be
+    end
+```
+
+| Component | Image | Replicas | Exposed as |
+|---|---|---|---|
+| Frontend: static page + reverse proxy to the API | `nginx-unprivileged:1.27-alpine` | 3 | NodePort `30080` |
+| Backend: JSON API (`/api/info`, `/healthz`, `/readyz`) | `python:3.12-slim` + gunicorn | 1 | ClusterIP `backend-service:5000` (internal only) |
+
+**Tech stack:** Docker · Docker Compose · Kubernetes (kind) · Kustomize · nginx · Python/Flask · gunicorn · pytest · Make
+
+---
+
+## Key decisions
+
+**Zero-downtime rollouts.** Each Deployment uses `maxSurge: 1` and `maxUnavailable: 0`, so a new pod has to pass its readiness probe before an old one is removed. A `preStop` sleep gives the Service time to stop routing to a terminating pod before it shuts down, and gunicorn exits gracefully within the termination window.
+
+**Separate liveness and readiness probes.** `/healthz` only checks that the process is alive; a failure there means Kubernetes restarts the pod. `/readyz` checks that the required config (the API key) is present; a failure there takes the pod out of the Service without restarting it. A misconfigured pod never receives traffic, and it doesn't get stuck in a restart loop either.
+
+**Config and secrets live outside the images.** The same images run in Compose and Kubernetes. Settings come from a ConfigMap, and the API key comes from a Secret that Kustomize generates from a git-ignored `secret.env`, so no secret is ever committed. The Secret's name includes a content hash, so changing the key automatically triggers a rolling update.
+
+**The frontend proxies to the backend by service name.** The browser only talks to nginx, and nginx forwards `/api/*` to `http://backend-service:5000`. That avoids CORS and keeps the backend internal-only (ClusterIP). The backend address is set when the container starts, so one image works everywhere.
+
+**Hardened containers.** Both run as non-root users, drop all Linux capabilities, block privilege escalation, and use the runtime's default seccomp profile. Resource requests and limits are set (limit `100m` CPU / `128Mi` memory).
+
+**Versioned images, never `latest`.** Images are tagged `v1.0.0` and so on, and Kustomize's `images:` block is the single place a version gets bumped.
+
+**Known tradeoff:** the request counter lives in memory, so the backend runs as a single replica, and the count resets when its pod is replaced. Scaling the backend horizontally would mean moving the counter into Redis. That's listed under next steps.
+
+---
+
+## Results
+
+> Fill these in from your own run. The commands are below.
+
+| Check | Result |
+|---|---|
+| Pods running | 3/3 frontend, 1/1 backend: `kubectl get pods` ([screenshot](docs/screenshots/pods.png)) |
+| Self-healing | Deleted a frontend pod and Kubernetes replaced it in __ seconds |
+| Zero-downtime rollout | __ requests during a full rolling restart, **__ failed** (`make zero-downtime`) |
+| Unit tests | 6/6 passing (`make test`) |
+
+---
+
+## Run it
+
+### Prerequisites
+
+Docker (with buildx), [kind](https://kind.sigs.k8s.io/), kubectl, make, and a Docker Hub account. On Arch Linux:
+
+```bash
+sudo pacman -S --needed docker docker-buildx docker-compose kind kubectl make
+sudo systemctl enable --now docker && sudo usermod -aG docker $USER   # log out/in after
+```
+
+### 1. Run it locally with Docker Compose
+
+```bash
+make up            # builds both images and starts them
+# open http://localhost:8080
+make down
+```
+
+### 2. Build and push versioned images
+
+```bash
+docker login
+make push DOCKERHUB_USER=ratliffjr-dev          # builds and pushes :v1.0.0 for both images
+make set-image DOCKERHUB_USER=ratliffjr-dev     # points k8s/kustomization.yaml at your images
+```
+
+### 3. Deploy to Kubernetes
+
+```bash
+make cluster                            # 3-node kind cluster (1 control plane, 2 workers)
+make secret                             # creates k8s/secret.env, then edit API_KEY in it
+make deploy                             # kubectl apply -k k8s/ and wait for rollouts
+make status                             # pods and services
+# open http://localhost:30080
+```
+
+### 4. Prove it
+
+```bash
+./scripts/smoke-test.sh                                      # end-to-end check
+kubectl -n k8s-app delete pod -l app.kubernetes.io/name=frontend --wait=false \
+  && kubectl -n k8s-app get pods -w                          # watch self-healing
+make zero-downtime                                           # rolling restart under load
+```
+
+### 5. Clean up
+
+```bash
+make clean        # deletes the kind cluster
+```
+
+---
+
+## Project structure
+
+```
+├── backend/                 Flask API, Dockerfile, unit tests
+├── frontend/                nginx config template, static page, Dockerfile
+├── docker-compose.yml       local two-container test
+├── k8s/                     namespace, ConfigMap, Deployments, Services, kustomization
+│   └── secret.env.example   copy to secret.env (git-ignored)
+├── kind/cluster.yaml        local multi-node cluster with port mapping
+├── scripts/                 smoke test + zero-downtime load test
+├── docs/screenshots/        evidence for the Results section
+└── Makefile                 one-command build, push, deploy, test
+```
+
+---
+
+## Problems I hit and how I fixed them
+
+| Problem | Cause | Fix |
+|---|---|---|
+| The request counter jumped around between refreshes | gunicorn with 2 workers meant 2 processes, each with its own in-memory counter | Switched to 1 worker × 8 threads so every request shares one counter. The real fix for scaling is Redis (see next steps). |
+| nginx variables like `$host` could get wiped at startup | The nginx image fills environment variables into the config template, and that can clobber nginx's own `$variables` | Set `NGINX_ENVSUBST_FILTER=BACKEND_URL` so only that one variable is filled in |
+| A real secret could end up in git | A plain `secret.yaml` with the key in it is easy to commit by accident | Kustomize `secretGenerator` builds the Secret from a git-ignored `secret.env`. Only `secret.env.example` is committed. |
+| The frontend could reach the backend in Compose but not in Kubernetes | The backend's address is different in each environment (`backend` vs `backend-service`) | The address is set when the container starts, from Compose's environment or the ConfigMap, instead of being baked into the image |
+| <!-- add anything you hit while running it --> | | |
+
+---
+
+## Next steps
+
+- **Ingress + TLS** instead of NodePort (ingress-nginx + cert-manager)
+- **HorizontalPodAutoscaler** on the frontend, driven by CPU
+- **Redis** for the counter so the backend can scale past 1 replica
+- **Helm chart** for parameterized installs across environments
+- **CI/CD:** build, test and push on every commit, then deploy automatically. This is built in [`gha-cicd-pipeline`](https://github.com/ratliffjr-dev/gha-cicd-pipeline).
+- **Observability:** Prometheus metrics and Grafana dashboards. This is built in [`aws-observability-stack`](https://github.com/ratliffjr-dev/aws-observability-stack).

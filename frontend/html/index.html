@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>k8s zero-downtime app</title>
+<style>
+  :root { --bg:#0f1419; --card:#1a2129; --text:#e6edf3; --muted:#8b98a5; --ok:#3fb950; --bad:#f85149; --accent:#58a6ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--text);
+         display:flex; min-height:100vh; align-items:center; justify-content:center; padding:16px; }
+  main { width:100%; max-width:560px; }
+  h1 { font-size:1.4rem; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 20px; }
+  .card { background:var(--card); border-radius:12px; padding:20px; }
+  .msg { font-size:1.15rem; margin:0 0 16px; }
+  .grid { display:grid; grid-template-columns: 1fr 1fr; gap:12px; }
+  .label { color:var(--muted); font-size:.8rem; text-transform:uppercase; letter-spacing:.04em; }
+  .value { font-family: ui-monospace, monospace; font-size:1rem; word-break:break-all; }
+  .big { font-size:2rem; color:var(--accent); }
+  .status { margin-top:16px; font-size:.9rem; }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; background:var(--muted); }
+  .up .dot { background:var(--ok); } .down .dot { background:var(--bad); }
+  @media (max-width:420px) { .grid { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>k8s zero-downtime app</h1>
+  <p class="sub">Frontend (nginx) → backend (Flask API), refreshing every 2 seconds.</p>
+  <div class="card">
+    <p class="msg" id="message">Connecting…</p>
+    <div class="grid">
+      <div><div class="label">Requests served</div><div class="value big" id="counter">–</div></div>
+      <div><div class="label">Environment</div><div class="value" id="env">–</div></div>
+      <div><div class="label">Frontend pod</div><div class="value" id="fe">–</div></div>
+      <div><div class="label">Backend pod</div><div class="value" id="be">–</div></div>
+    </div>
+    <div class="status" id="status"><span class="dot"></span><span id="statusText">Waiting for backend</span></div>
+  </div>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  async function refresh() {
+    try {
+      const res = await fetch("/api/info", { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const d = await res.json();
+      $("message").textContent = d.message;
+      $("counter").textContent = d.counter;
+      $("env").textContent = d.environment;
+      $("be").textContent = d.hostname;
+      $("fe").textContent = res.headers.get("X-Frontend-Pod") || "–";
+      $("status").className = "status up";
+      $("statusText").textContent = "Backend reachable · API key " + (d.api_key_configured ? "configured" : "missing");
+    } catch (e) {
+      $("status").className = "status down";
+      $("statusText").textContent = "Backend unreachable (" + e.message + ")";
+    }
+  }
+  refresh();
+  setInterval(refresh, 2000);
+</script>
+</body>
+</html>
