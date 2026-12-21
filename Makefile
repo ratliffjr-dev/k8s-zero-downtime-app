@@ -4,10 +4,13 @@ TAG            ?= v1.0.0
 BACKEND        = $(DOCKERHUB_USER)/k8s-app-backend:$(TAG)
 FRONTEND       = $(DOCKERHUB_USER)/k8s-app-frontend:$(TAG)
 
-.PHONY: test up down build push set-image cluster secret deploy status zero-downtime clean
+.PHONY: lint test up down build push set-image cluster secret deploy status zero-downtime clean
 
-test:            ## run backend unit tests
-	cd backend && python -m pytest -q
+lint:            ## lint Python (same check as CI)
+	ruff check .
+
+test:            ## unit tests with coverage (CI fails under 90%)
+	cd backend && python -m pytest -q --cov=app --cov-report=term-missing --cov-fail-under=90
 
 up:              ## run locally with Docker Compose -> http://localhost:8080
 	docker compose up --build -d && docker compose ps

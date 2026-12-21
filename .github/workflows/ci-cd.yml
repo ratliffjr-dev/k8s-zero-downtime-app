@@ -1,0 +1,172 @@
+# Lint -> test -> build & scan -> push -> deploy to a throwaway Kubernetes cluster -> verify.
+# Pull requests run lint, test and build only. Only main gets pushed and deployed.
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Least privilege: the workflow can only read the repo
+permissions:
+  contents: read
+
+# A newer push to the same PR cancels the older run
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash          # -eo pipefail: any failing command fails the step
+
+env:
+  IMAGE_TAG: v1.0.${{ github.run_number }}
+  DOCKERHUB_USER: ${{ vars.DOCKERHUB_USERNAME }}   # a repo variable, not a secret (it's public anyway)
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+
+      - name: Install tools
+        run: pip install -r backend/requirements-dev.txt
+
+      - name: Python (ruff)
+        run: ruff check . --output-format=github
+
+      - name: Backend Dockerfile (hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: backend/Dockerfile
+          failure-threshold: warning
+
+      - name: Frontend Dockerfile (hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: frontend/Dockerfile
+          failure-threshold: warning
+
+      - name: Kubernetes manifests (kustomize + kubeconform)
+        run: |
+          cp k8s/secret.env.example k8s/secret.env      # placeholder so kustomize can render
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            | tar -xz kubeconform
+          kubectl kustomize k8s/ | ./kubeconform -strict -summary
+
+  test:
+    name: Test
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r backend/requirements-dev.txt
+
+      - name: Unit tests + coverage (fails under 90%)
+        working-directory: backend
+        run: |
+          python -m pytest -q --cov=app --cov-report=term-missing --cov-fail-under=90 | tee pytest.txt
+          { echo "### Unit tests and coverage"; echo '```'; tail -n 12 pytest.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build & scan (${{ matrix.component }})
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        component: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.component }}
+          load: true
+          tags: k8s-app-${{ matrix.component }}:ci
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+
+      - name: Vulnerability scan (Trivy, fail on fixable CRITICAL)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1 \
+            image --no-progress --severity CRITICAL --ignore-unfixed --exit-code 1 \
+            k8s-app-${{ matrix.component }}:ci
+
+      - name: Log in to Docker Hub
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}    # stored in GitHub Secrets, masked in logs
+
+      - name: Push versioned image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          repo="$DOCKERHUB_USER/k8s-app-${{ matrix.component }}"
+          for tag in "$IMAGE_TAG" "sha-${GITHUB_SHA::7}"; do
+            docker tag "k8s-app-${{ matrix.component }}:ci" "$repo:$tag"
+            docker push "$repo:$tag"
+          done
+          echo "Pushed \`$repo:$IMAGE_TAG\` and \`$repo:sha-${GITHUB_SHA::7}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy & verify (ephemeral kind cluster)
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: kind-ephemeral        # every deploy is recorded under the repo's Deployments
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create 3-node Kubernetes cluster
+        uses: helm/kind-action@v1
+        with:
+          config: kind/cluster.yaml
+          cluster_name: k8s-app
+
+      - name: Configure release
+        run: |
+          # Throwaway key for this run only; generated here, never printed or stored
+          echo "API_KEY=$(openssl rand -hex 16)" > k8s/secret.env
+          make set-image DOCKERHUB_USER="$DOCKERHUB_USER" TAG="$IMAGE_TAG"
+          echo "Deploying:"; kubectl kustomize k8s/ | grep 'image:'
+
+      - name: Deploy (pulls the images just pushed to Docker Hub)
+        run: make deploy
+
+      - name: Smoke test
+        run: ./scripts/smoke-test.sh
+
+      - name: Zero-downtime test (rolling restart under load)
+        run: ./scripts/zero-downtime-test.sh http://localhost:30080/api/info 30
+
+      - name: Show cluster state if anything failed
+        if: failure()
+        run: |
+          kubectl -n k8s-app get pods -o wide || true
+          kubectl -n k8s-app describe pods | tail -n 80 || true
+          kubectl -n k8s-app logs -l app.kubernetes.io/part-of=k8s-zero-downtime-app --all-containers --tail=50 || true

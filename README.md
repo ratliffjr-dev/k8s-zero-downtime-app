@@ -1,6 +1,8 @@
 # k8s-zero-downtime-app
 
-A two-tier web app (nginx frontend + Flask API) containerized with Docker and deployed to Kubernetes with **zero-downtime rolling updates**, self-healing health probes, and config and secrets kept out of the images.
+[![CI/CD](https://github.com/ratliffjr-dev/k8s-zero-downtime-app/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/ratliffjr-dev/k8s-zero-downtime-app/actions/workflows/ci-cd.yml)
+
+A two-tier web app (nginx frontend + Flask API) containerized with Docker and deployed to Kubernetes with **zero-downtime rolling updates**, self-healing health probes, and config and secrets kept out of the images. A GitHub Actions pipeline lints, tests, scans, ships and verifies it on every push.
 
 The problem this solves: an app running on a single server goes down whenever that server does, and every deploy means downtime. Here, the same app runs as replicated pods that Kubernetes restarts on failure and replaces one at a time on deploy. A load test confirms that no requests are dropped during a full rolling restart.
 
@@ -29,7 +31,7 @@ flowchart LR
 | Frontend: static page + reverse proxy to the API | `nginx-unprivileged:1.27-alpine` | 3 | NodePort `30080` |
 | Backend: JSON API (`/api/info`, `/healthz`, `/readyz`) | `python:3.12-slim` + gunicorn | 1 | ClusterIP `backend-service:5000` (internal only) |
 
-**Tech stack:** Docker · Docker Compose · Kubernetes (kind) · Kustomize · nginx · Python/Flask · gunicorn · pytest · Make
+**Tech stack:** Docker · Docker Compose · Kubernetes (kind) · Kustomize · nginx · Python/Flask · gunicorn · pytest · GitHub Actions · Trivy · hadolint · ruff · Make
 
 ---
 
@@ -51,6 +53,52 @@ flowchart LR
 
 ---
 
+## CI/CD pipeline
+
+Every push runs [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml). Each stage only runs if the one before it passed.
+
+```mermaid
+flowchart LR
+    push([push / PR]) --> lint[Lint<br/>ruff · hadolint · kubeconform]
+    lint --> test[Test<br/>pytest · coverage ≥ 90%]
+    test --> build[Build & scan<br/>buildx · Trivy]
+    build -->|main only| pushimg[Push to Docker Hub<br/>v1.0.RUN + sha tags]
+    pushimg --> deploy[Deploy<br/>ephemeral 3-node kind cluster]
+    deploy --> verify[Verify<br/>smoke test · zero-downtime test]
+```
+
+| Stage | What it checks | Fails the build when |
+|---|---|---|
+| **Lint** | Python style and bugs (ruff), Dockerfile best practices (hadolint), Kubernetes manifests against the API schema (kustomize + kubeconform) | any rule is violated or a manifest is invalid |
+| **Test** | Unit tests with coverage | a test fails or coverage drops below 90% |
+| **Build & scan** | Builds both images with layer caching, then scans them for known vulnerabilities (Trivy) | a fixable CRITICAL CVE is found |
+| **Push** *(main only)* | Tags each image `v1.0.<run number>` and `sha-<commit>`, then pushes it | login or push fails |
+| **Deploy & verify** *(main only)* | Spins up a real 3-node Kubernetes cluster inside the runner, deploys the images that were just pushed, then runs the smoke test and the zero-downtime test | a rollout doesn't finish, the app doesn't answer, or **any** request fails during a rolling restart |
+
+**Pull requests** run lint, test and build & scan, but never push or deploy. A newer push to the same PR cancels the older run.
+
+**Every deploy is recorded** under the repo's *Deployments* (`kind-ephemeral` environment), and each run's summary shows the coverage, the pushed tags and the zero-downtime numbers.
+
+**Why an ephemeral cluster:** GitHub's runners can't reach a cluster on a laptop, and a cloud cluster costs money. A throwaway kind cluster inside the runner deploys the *real* images to *real* Kubernetes on every push, for $0. Pointing the same pipeline at a long-lived cluster would mean replacing the "Create cluster" step with credentials for that cluster, or switching to GitOps (Argo CD watching this repo).
+
+### Security in a public repo
+
+- **No credentials in code or logs.** The Docker Hub token lives in GitHub Secrets and is masked in logs. The Docker Hub username is a repo *variable*, since it's already public in the image names.
+- **Pull requests from forks can't read secrets.** The workflow uses `pull_request`, never `pull_request_target`, and PRs never push or deploy.
+- **Least privilege:** the workflow token is read-only (`permissions: contents: read`).
+- **The app's API key is generated per run** (`openssl rand`), never stored or printed. Locally it lives in the git-ignored `k8s/secret.env`.
+- **Pinned tool versions** (Trivy, kubeconform, actions by major version), so a run is reproducible.
+
+### Set it up on a fork
+
+1. Docker Hub → Account settings → **Personal access tokens** → create a **Read & Write** token.
+2. GitHub repo → Settings → Secrets and variables → Actions:
+   - **Secrets** tab: `DOCKERHUB_TOKEN` = the token
+   - **Variables** tab: `DOCKERHUB_USERNAME` = your Docker Hub username
+3. Push to `main`. Check the Actions tab.
+
+---
+
 ## Results
 
 Measured on a local 3-node kind cluster (1 control plane, 2 workers).
@@ -60,7 +108,7 @@ Measured on a local 3-node kind cluster (1 control plane, 2 workers).
 | **Zero-downtime rollout** | **544 / 544 requests succeeded, 0 failed**, while every frontend and backend pod was restarted (`make zero-downtime`) |
 | **Self-healing** | Deleted a frontend pod and was back to 3/3 ready replicas in **6.6 seconds** |
 | **Deployment** | 3/3 frontend + 1/1 backend pods `Running` with 0 restarts, spread across both worker nodes |
-| **Unit tests** | 6/6 passing (`make test`) |
+| **Unit tests** | 6/6 passing, **100% coverage** (`make test`) |
 | **Images** | [`eazayydev/k8s-app-frontend:v1.0.0`](https://hub.docker.com/r/eazayydev/k8s-app-frontend) · [`eazayydev/k8s-app-backend:v1.0.0`](https://hub.docker.com/r/eazayydev/k8s-app-backend) |
 
 <table>
@@ -124,6 +172,11 @@ make status                             # pods and services
 ### 4. Prove it
 
 ```bash
+make lint && make test                                       # same checks CI runs
+```
+
+
+```bash
 ./scripts/smoke-test.sh                                      # end-to-end check
 kubectl -n k8s-app delete pod -l app.kubernetes.io/name=frontend --wait=false \
   && kubectl -n k8s-app get pods -w                          # watch self-healing
@@ -147,7 +200,9 @@ make clean        # deletes the kind cluster
 ├── k8s/                     namespace, ConfigMap, Deployments, Services, kustomization
 │   └── secret.env.example   copy to secret.env (git-ignored)
 ├── kind/cluster.yaml        local multi-node cluster with port mapping
-├── scripts/                 smoke test + zero-downtime load test
+├── scripts/                 smoke test + zero-downtime load test (both run in CI)
+├── .github/workflows/       CI/CD pipeline
+├── ruff.toml                Python lint rules
 ├── docs/screenshots/        evidence for the Results section
 └── Makefile                 one-command build, push, deploy, test
 ```
@@ -173,5 +228,6 @@ make clean        # deletes the kind cluster
 - **HorizontalPodAutoscaler** on the frontend, driven by CPU
 - **Redis** for the counter so the backend can scale past 1 replica
 - **Helm chart** for parameterized installs across environments
-- **CI/CD:** build, test and push on every commit, then deploy automatically. This is built in [`gha-cicd-pipeline`](https://github.com/ratliffjr-dev/gha-cicd-pipeline).
+- **GitOps:** Argo CD syncing this repo to a long-lived cluster, with the pipeline only building and tagging
+- **Rollback job:** a manual workflow that re-deploys a previous `v1.0.N` tag
 - **Observability:** Prometheus metrics and Grafana dashboards. This is built in [`aws-observability-stack`](https://github.com/ratliffjr-dev/aws-observability-stack).

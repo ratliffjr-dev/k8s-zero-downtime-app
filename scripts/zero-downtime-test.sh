@@ -26,4 +26,18 @@ wait
 total=$((ok+fail))
 echo
 echo "Requests: $total   OK: $ok   Failed: $fail"
-[ "$fail" -eq 0 ] && echo "Result: ZERO DOWNTIME during rolling restart" || echo "Result: $fail failed requests"
+if [ "$fail" -eq 0 ]; then
+  echo "Result: ZERO DOWNTIME during rolling restart"
+else
+  echo "Result: $fail failed requests"
+fi
+
+# In GitHub Actions, add the numbers to the run summary
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  { echo "### Zero-downtime rollout test"
+    echo "| Requests | OK | Failed |"
+    echo "|---|---|---|"
+    echo "| $total | $ok | $fail |"; } >> "$GITHUB_STEP_SUMMARY"
+fi
+
+[ "$fail" -eq 0 ]   # non-zero exit if anything failed, so CI catches it
