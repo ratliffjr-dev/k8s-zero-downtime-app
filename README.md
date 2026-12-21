@@ -109,9 +109,15 @@ Measured on a local 3-node kind cluster (1 control plane, 2 workers).
 | **Self-healing** | Deleted a frontend pod and was back to 3/3 ready replicas in **6.6 seconds** |
 | **Deployment** | 3/3 frontend + 1/1 backend pods `Running` with 0 restarts, spread across both worker nodes |
 | **Unit tests** | 6/6 passing, **100% coverage** (`make test`) |
+| **CI/CD pipeline** | Push to verified deploy in **3m 28s**: lint, test, scan, push, deploy to a fresh 3-node cluster, smoke test, zero-downtime test |
+| **Zero downtime, in CI** | **267 / 267 requests OK, 0 failed** during a rolling restart, on every deploy |
+| **Security gate** | Blocked a release with 3 fixable CRITICAL CVEs before it reached Docker Hub ([details](#security-gate-in-action)) |
 | **Images** | [`eazayydev/k8s-app-frontend:v1.0.0`](https://hub.docker.com/r/eazayydev/k8s-app-frontend) · [`eazayydev/k8s-app-backend:v1.0.0`](https://hub.docker.com/r/eazayydev/k8s-app-backend) |
 
 <table>
+<tr>
+<td><b>CI/CD run: every stage green</b><br><img src="docs/screenshots/ci-green.png" alt="GitHub Actions run with lint, test, build and scan, and deploy and verify all passing"></td>
+</tr>
 <tr>
 <td><b>Rolling restart under load</b><br><img src="docs/screenshots/zero-downtime.png" alt="544 of 544 requests OK during a rolling restart"></td>
 </tr>
@@ -125,6 +131,25 @@ Measured on a local 3-node kind cluster (1 control plane, 2 workers).
 <td><b>Same images under Docker Compose</b><br><img src="docs/screenshots/app.png" alt="App running locally under Docker Compose"></td>
 </tr>
 </table>
+
+### Security gate in action
+
+The first time the pipeline ran, Trivy scanned the frontend image and **stopped the release**. Nothing was pushed or deployed. This is the actual output from that run:
+
+```
+k8s-app-frontend:ci (alpine 3.21.3)
+===================================
+Total: 3 (CRITICAL: 3)
+
+│   Library   │  Vulnerability  │ Severity │ Status │ Installed Version │ Fixed Version │                  Title                   │
+│ brotli-libs │ CVE-2026-111497 │ CRITICAL │ fixed  │ 1.1.0-r2          │ 1.1.1-r0      │ brotli: Out-of-Bounds Write in Decoder   │
+│ libcrypto3  │ CVE-2026-31789  │ CRITICAL │ fixed  │ 3.3.3-r0          │ 3.3.7-r0      │ openssl: Heap buffer overflow (X.509)    │
+│ libssl3     │ CVE-2026-31789  │ CRITICAL │ fixed  │ 3.3.3-r0          │ 3.3.7-r0      │ openssl: Heap buffer overflow (X.509)    │
+
+##[error]Process completed with exit code 1.
+```
+
+The fix was to patch OS packages at build time (`apk upgrade` in the frontend Dockerfile). The next run scanned clean and shipped.
 
 ---
 
@@ -217,7 +242,7 @@ make clean        # deletes the kind cluster
 | nginx variables like `$host` could get wiped at startup | The nginx image fills environment variables into the config template, and that can clobber nginx's own `$variables` | Set `NGINX_ENVSUBST_FILTER=BACKEND_URL` so only that one variable is filled in |
 | A real secret could end up in git | A plain `secret.yaml` with the key in it is easy to commit by accident | Kustomize `secretGenerator` builds the Secret from a git-ignored `secret.env`. Only `secret.env.example` is committed. |
 | The frontend could reach the backend in Compose but not in Kubernetes | The backend's address is different in each environment (`backend` vs `backend-service`) | The address is set when the container starts, from Compose's environment or the ConfigMap, instead of being baked into the image |
-| **The pipeline blocked the first release:** Trivy found 3 fixable CRITICAL CVEs (brotli, OpenSSL) in the frontend image | The pinned `nginx-unprivileged` base image lagged behind Alpine security patches | The frontend image now runs `apk upgrade` at build time, and the scan stays a hard gate, so a vulnerable image cannot reach Docker Hub or the cluster ([failed run](docs/screenshots/ci-blocked-cves.png)) |
+| **The pipeline blocked the first release:** Trivy found 3 fixable CRITICAL CVEs (brotli, OpenSSL) in the frontend image | The pinned `nginx-unprivileged` base image lagged behind Alpine security patches | The frontend image now runs `apk upgrade` at build time, and the scan stays a hard gate, so a vulnerable image cannot reach Docker Hub or the cluster ([scan output](#security-gate-in-action)) |
 | The first CI deploy failed its smoke test with a **502** | The cluster nodes were still starting, and the test fired in the same second the backend became ready, before Kubernetes had routed traffic to it | The pipeline now waits for all nodes to be Ready, and the smoke test retries for up to ~30s, so it judges the deploy, not a startup race |
 | Docker builds failed with `docker-credential-desktop: executable file not found` | After Docker Desktop was removed, `~/.docker/config.json` still pointed at its credential helper | Removed the `credsStore` entry so the Docker Engine uses its default credential storage |
 | `docker push` was denied | The image was tagged with the wrong Docker Hub namespace | Made the namespace a single Makefile variable (`DOCKERHUB_USER`) used by both `push` and `set-image`, so tags and manifests always match |
