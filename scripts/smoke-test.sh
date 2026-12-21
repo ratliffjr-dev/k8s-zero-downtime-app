@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Quick check that the app answers end to end: ./scripts/smoke-test.sh [base-url]
+# End-to-end check: ./scripts/smoke-test.sh [base-url]
+# Retries for up to ~30s, because right after a rollout, Service routing can lag pod readiness by a moment.
 set -euo pipefail
 BASE="${1:-http://localhost:30080}"
-echo "GET $BASE/healthz";  curl -fsS "$BASE/healthz"
-echo "GET $BASE/api/info"; curl -fsS "$BASE/api/info"; echo
+CURL="curl -fsS --retry 10 --retry-delay 3 --retry-all-errors --max-time 5"
+echo "GET $BASE/healthz";  $CURL "$BASE/healthz"
+echo "GET $BASE/api/info"; $CURL "$BASE/api/info"; echo
 echo "Smoke test passed."
