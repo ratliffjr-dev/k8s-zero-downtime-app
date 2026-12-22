@@ -39,3 +39,17 @@ def test_readyz_ready_with_key(client):
 def test_readyz_not_ready_without_key(client, monkeypatch):
     monkeypatch.delenv("API_KEY")
     assert client.get("/readyz").status_code == 503
+
+
+def test_metrics_endpoint_exposes_request_counts(client):
+    client.get("/api/info")
+    body = client.get("/metrics").get_data(as_text=True)
+    assert 'http_requests_total{endpoint="/api/info",method="GET",status="200"}' in body
+    assert "http_request_duration_seconds_bucket" in body
+
+
+def test_unknown_paths_use_a_bounded_label(client):
+    assert client.get("/no/such/page").status_code == 404
+    body = client.get("/metrics").get_data(as_text=True)
+    assert 'endpoint="unmatched"' in body
+    assert "/no/such/page" not in body

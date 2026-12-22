@@ -29,7 +29,7 @@ flowchart LR
 | Component | Image | Replicas | Exposed as |
 |---|---|---|---|
 | Frontend: static page + reverse proxy to the API | `nginx-unprivileged:1.27-alpine` | 3 | NodePort `30080` |
-| Backend: JSON API (`/api/info`, `/healthz`, `/readyz`) | `python:3.12-slim` + gunicorn | 1 | ClusterIP `backend-service:5000` (internal only) |
+| Backend: JSON API (`/api/info`, `/healthz`, `/readyz`, Prometheus `/metrics`) | `python:3.12-slim` + gunicorn | 1 | ClusterIP `backend-service:5000` (internal only) |
 
 **Tech stack:** Docker · Docker Compose · Kubernetes (kind) · Kustomize · nginx · Python/Flask · gunicorn · pytest · GitHub Actions · Trivy · hadolint · ruff · Make
 
@@ -108,7 +108,7 @@ Measured on a local 3-node kind cluster (1 control plane, 2 workers).
 | **Zero-downtime rollout** | **544 / 544 requests succeeded, 0 failed**, while every frontend and backend pod was restarted (`make zero-downtime`) |
 | **Self-healing** | Deleted a frontend pod and was back to 3/3 ready replicas in **6.6 seconds** |
 | **Deployment** | 3/3 frontend + 1/1 backend pods `Running` with 0 restarts, spread across both worker nodes |
-| **Unit tests** | 6/6 passing, **100% coverage** (`make test`) |
+| **Unit tests** | 8/8 passing, **100% coverage** (`make test`) |
 | **CI/CD pipeline** | Push to verified deploy in **3m 28s**: lint, test, scan, push, deploy to a fresh 3-node cluster, smoke test, zero-downtime test |
 | **Zero downtime, in CI** | **267 / 267 requests OK, 0 failed** during a rolling restart, on every deploy |
 | **Security gate** | Blocked a release with 3 fixable CRITICAL CVEs before it reached Docker Hub ([details](#security-gate-in-action)) |
@@ -257,4 +257,4 @@ make clean        # deletes the kind cluster
 - **Helm chart** for parameterized installs across environments
 - **GitOps:** Argo CD syncing this repo to a long-lived cluster, with the pipeline only building and tagging
 - **Rollback job:** a manual workflow that re-deploys a previous `v1.0.N` tag
-- **Observability:** Prometheus metrics and Grafana dashboards. This is built in [`aws-observability-stack`](https://github.com/ratliffjr-dev/aws-observability-stack).
+- **Observability:** the backend exposes Prometheus metrics (request rate, status codes, latency histogram) at `/metrics`. [`aws-observability-stack`](https://github.com/ratliffjr-dev/aws-observability-stack) scrapes them with Prometheus, graphs them in Grafana, and alerts on them through Alertmanager and SNS.
